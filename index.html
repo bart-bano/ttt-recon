@@ -179,7 +179,7 @@ header h1 em{font-style:normal;color:var(--gold)}
 
 <div id="captureZone">
   <button id="bigBtn" disabled>Markeer<br>punt<small id="btnSub">wacht op GPS-fix</small></button>
-  <div id="captureHint">Tik op het punt zelf — positie wordt meteen bevroren</div>
+  <div id="captureHint">Tik op het punt zelf — verse GPS-fix per punt · v2</div>
 </div>
 
 <div id="toolbar">
@@ -273,21 +273,41 @@ var btnSub = document.getElementById("btnSub");
 
 function fmtAcc(a){ return a==null ? "—" : ("±"+Math.round(a)+" m"); }
 
-if("geolocation" in navigator){
-  navigator.geolocation.watchPosition(function(pos){
+var watchId = null;
+var lastFixAt = 0;
+
+function startWatch(){
+  if(!("geolocation" in navigator)){ gpsTxt.textContent = "geen GPS"; return; }
+  if(watchId!=null){ try{ navigator.geolocation.clearWatch(watchId); }catch(e){} }
+  watchId = navigator.geolocation.watchPosition(function(pos){
     lastFix = pos;
-    var a = pos.coords.accuracy;
-    gpsDot.className = a<=12 ? "ok" : (a<=35 ? "mid" : "");
-    gpsTxt.textContent = fmtAcc(a);
+    lastFixAt = Date.now();
     bigBtn.disabled = false;
-    btnSub.textContent = fmtAcc(a);
+    updateGpsChip();
   }, function(err){
     gpsTxt.textContent = "geen GPS";
     btnSub.textContent = err.code===1 ? "locatie geweigerd" : "geen fix";
-  }, {enableHighAccuracy:true, maximumAge:2000, timeout:15000});
-}else{
-  gpsTxt.textContent = "geen GPS";
+  }, {enableHighAccuracy:true, maximumAge:0, timeout:15000});
 }
+
+function updateGpsChip(){
+  if(!lastFix){ return; }
+  var a = lastFix.coords.accuracy;
+  var age = Math.round((Date.now()-lastFixAt)/1000);
+  var stale = age > 15;
+  gpsDot.className = stale ? "" : (a<=12 ? "ok" : (a<=35 ? "mid" : ""));
+  gpsTxt.textContent = fmtAcc(a) + (stale ? " · "+age+"s oud" : "");
+  btnSub.textContent = stale ? "fix verouderd — herstart" : fmtAcc(a);
+  if(stale) startWatch();
+}
+setInterval(updateGpsChip, 3000);
+
+startWatch();
+document.addEventListener("visibilitychange", function(){
+  if(document.visibilityState==="visible") startWatch();
+});
+window.addEventListener("pageshow", startWatch);
+window.addEventListener("focus", startWatch);
 
 /* ---------------- wake lock ---------------- */
 var wakeBtn = document.getElementById("wakeBtn");
@@ -327,25 +347,45 @@ TAGS.forEach(function(t){
   tagRow.appendChild(b);
 });
 
+function applyFixToPending(fix, fresh){
+  if(!pending) return;
+  pending.lat = fix.coords.latitude;
+  pending.lon = fix.coords.longitude;
+  pending.ele = (fix.coords.altitude==null ? null : Math.round(fix.coords.altitude*10)/10);
+  pending.acc = Math.round(fix.coords.accuracy);
+  pending.fresh = !!fresh;
+  sheetCoords.textContent = pending.lat.toFixed(5)+", "+pending.lon.toFixed(5)
+    +"  ·  ±"+pending.acc+" m"
+    +(fresh ? "  ·  VERSE FIX" : "  ·  wacht op verse fix…")
+    +"  ·  "+hhmmss(pending.time);
+}
+
 bigBtn.addEventListener("click", function(){
-  var fix = lastFix;
-  if(!fix){ toast("Nog geen GPS-fix"); return; }
   pending = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2,6),
     time: new Date().toISOString(),
-    lat: fix.coords.latitude,
-    lon: fix.coords.longitude,
-    ele: (fix.coords.altitude==null ? null : Math.round(fix.coords.altitude*10)/10),
-    acc: Math.round(fix.coords.accuracy),
+    lat: null, lon: null, ele: null, acc: null, fresh: false,
     tags: [], note: "", hasPhoto: false
   };
   pendingPhotoBlob = null;
   sheetTitle.textContent = "Punt " + (points.length+1);
-  sheetCoords.textContent = pending.lat.toFixed(5)+", "+pending.lon.toFixed(5)+"  ·  ±"+pending.acc+" m  ·  "+hhmmss(pending.time);
+  sheetCoords.textContent = "positie bepalen…";
+  // voorlopig: laatste bekende fix, wordt zo dadelijk vervangen door een verse
+  if(lastFix) applyFixToPending(lastFix, false);
   noteInput.value = "";
   photoPrev.style.display = "none"; photoPrev.src = "";
   tagRow.querySelectorAll(".chip").forEach(function(c){ c.classList.remove("sel"); });
   overlay.classList.add("show"); sheet.classList.add("show");
+  // ALTIJD een verse fix opvragen op het moment van markeren
+  var pid = pending.id;
+  navigator.geolocation.getCurrentPosition(function(pos){
+    lastFix = pos; lastFixAt = Date.now(); updateGpsChip();
+    if(pending && pending.id===pid) applyFixToPending(pos, true);
+  }, function(){
+    if(pending && pending.id===pid && pending.lat==null){
+      sheetCoords.textContent = "geen positie — punt wordt bewaard op tijdstip "+hhmmss(pending.time);
+    }
+  }, {enableHighAccuracy:true, maximumAge:0, timeout:12000});
 });
 
 photoBtn.addEventListener("click", function(){ photoInput.click(); });
@@ -377,6 +417,7 @@ document.getElementById("saveBtn").addEventListener("click", async function(){
   }
   points.push(pending);
   persist();
+  invalidateZip();
   closeSheet();
   renderList();
   toast("Punt "+points.length+" bewaard");
@@ -425,7 +466,7 @@ function renderList(){
     card.innerHTML =
       '<div class="idx">P'+i+'</div>'+
       '<div class="body">'+
-        '<div class="meta">'+hhmmss(p.time)+' · '+p.lat.toFixed(5)+', '+p.lon.toFixed(5)+' · ±'+p.acc+' m</div>'+
+        '<div class="meta">'+hhmmss(p.time)+' · '+(p.lat==null ? 'geen fix (tijd bewaard)' : p.lat.toFixed(5)+', '+p.lon.toFixed(5)+' · ±'+p.acc+' m')+'</div>'+
         (tagsHtml ? '<div class="tags">'+tagsHtml+'</div>' : '')+
         (p.note ? '<div class="note">'+esc(p.note)+'</div>' : '')+
       '</div>'+
@@ -445,7 +486,7 @@ function renderList(){
       var id = b.getAttribute("data-del");
       if(!confirm("Dit punt verwijderen?")) return;
       points = points.filter(function(p){ return p.id!==id; });
-      photoDel(id); persist(); renderList();
+      photoDel(id); persist(); invalidateZip(); renderList();
     });
   });
 }
@@ -459,7 +500,7 @@ function esc(s){
 document.getElementById("clearBtn").addEventListener("click", function(){
   if(!points.length){ return; }
   if(!confirm("Alle "+points.length+" punten en foto's wissen?")) return;
-  points = []; persist(); photoClearAll(); renderList();
+  points = []; persist(); photoClearAll(); invalidateZip(); renderList();
 });
 
 /* ---------------- exports ---------------- */
@@ -477,8 +518,9 @@ function buildGPX(withLinks){
     '<metadata><name>TTT recon '+dateStamp()+'</name><time>'+new Date().toISOString()+'</time></metadata>\n';
   points.forEach(function(p, idx){
     var i = idx+1;
-    var name = "P"+i + (p.tags.length ? " "+p.tags.join("/") : "");
-    out += '<wpt lat="'+p.lat.toFixed(6)+'" lon="'+p.lon.toFixed(6)+'">';
+    var name = "P"+i + (p.lat==null ? " NOFIX" : "") + (p.tags.length ? " "+p.tags.join("/") : "");
+    var lat = (p.lat==null ? 0 : p.lat), lon = (p.lon==null ? 0 : p.lon);
+    out += '<wpt lat="'+lat.toFixed(6)+'" lon="'+lon.toFixed(6)+'">';
     if(p.ele!=null) out += '<ele>'+p.ele+'</ele>';
     out += '<time>'+p.time+'</time>';
     out += '<name>'+esc(name)+'</name>';
@@ -506,20 +548,54 @@ document.getElementById("gpxBtn").addEventListener("click", function(){
   toast("GPX geëxporteerd");
 });
 
-document.getElementById("zipBtn").addEventListener("click", async function(){
+/* ZIP in twee stappen: eerst bouwen (async), dan bewaren binnen een verse tik.
+   iOS laat downloads/delen alleen toe direct na een gebruikerstik — daarom faalde v1. */
+var zipBtnEl = document.getElementById("zipBtn");
+var preparedZip = null;
+function invalidateZip(){
+  preparedZip = null;
+  zipBtnEl.textContent = "export ZIP (gpx + foto's)";
+}
+
+zipBtnEl.addEventListener("click", function(){
   if(!points.length){ toast("Geen punten"); return; }
-  var files = [{name:"ttt-recon_"+dateStamp()+".gpx", data:new TextEncoder().encode(buildGPX(true)), date:new Date()}];
-  for(var idx=0; idx<points.length; idx++){
-    var p = points[idx];
-    if(!p.hasPhoto) continue;
-    var blob = await photoGet(p.id);
-    if(blob){
-      var buf = new Uint8Array(await blob.arrayBuffer());
-      files.push({name:photoName(p, idx+1), data:buf, date:new Date(p.time)});
+
+  // Stap 2: ZIP staat klaar → bewaren/delen, synchron binnen deze tik
+  if(preparedZip){
+    var z = preparedZip;
+    var shared = false;
+    if(navigator.canShare && window.File){
+      try{
+        var f = new File([z.blob], z.name, {type:"application/zip"});
+        if(navigator.canShare({files:[f]})){
+          navigator.share({files:[f]}).catch(function(){});
+          shared = true;
+        }
+      }catch(e){}
     }
+    if(!shared) download(z.blob, z.name);
+    return;
   }
-  download(makeZip(files), "ttt-recon_"+dateStamp()+".zip");
-  toast("ZIP geëxporteerd ("+files.length+" bestanden)");
+
+  // Stap 1: bouwen
+  zipBtnEl.textContent = "bezig…";
+  (async function(){
+    var files = [{name:"ttt-recon_"+dateStamp()+".gpx", data:new TextEncoder().encode(buildGPX(true)), date:new Date()}];
+    var nPhotos = 0;
+    for(var idx=0; idx<points.length; idx++){
+      var p = points[idx];
+      if(!p.hasPhoto) continue;
+      var blob = await photoGet(p.id);
+      if(blob){
+        var buf = new Uint8Array(await blob.arrayBuffer());
+        files.push({name:photoName(p, idx+1), data:buf, date:new Date(p.time)});
+        nPhotos++;
+      }
+    }
+    preparedZip = {blob: makeZip(files), name: "ttt-recon_"+dateStamp()+".zip"};
+    zipBtnEl.textContent = "ZIP klaar ("+nPhotos+" foto's) — tik om te bewaren";
+    toast("Tik nogmaals om te bewaren of te delen");
+  })();
 });
 
 /* ---------------- minimal ZIP writer (store, no compression) ---------------- */
